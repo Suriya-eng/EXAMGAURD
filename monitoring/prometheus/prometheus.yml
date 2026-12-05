@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: 'examguard-ai'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['examguard-app:3000']

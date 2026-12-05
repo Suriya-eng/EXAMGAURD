@@ -1,0 +1,6 @@
+{
+  "name": "EXAMGUARD AI",
+  "description": "AI-Powered Self-Healing Examination Result Portal and Autonomous Infrastructure Operations Platform. Detect. Diagnose. Recover. Verify.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
