@@ -1,5 +1,13 @@
 let inMemoryToken: string | null = null;
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, '') ?? '';
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE ? `${API_BASE}${normalizedPath}` : normalizedPath;
+}
+
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
@@ -31,7 +39,7 @@ export async function apiRequest<T>(
   }
   headers.set('X-Requested-With', 'XMLHttpRequest');
 
-  const response = await fetch(path, {
+  const response = await fetch(resolveApiUrl(path), {
     ...options,
     headers,
   });
@@ -45,6 +53,8 @@ export async function apiRequest<T>(
     const errMsg =
       typeof data === 'object' && data !== null && 'error' in data
         ? String((data as { error: unknown }).error)
+        : response.status === 404
+        ? `API endpoint not found (404) for ${path}. Verify serverless routing or VITE_API_BASE_URL.`
         : `Request failed with status ${response.status}`;
     const errCode =
       typeof data === 'object' && data !== null && 'code' in data

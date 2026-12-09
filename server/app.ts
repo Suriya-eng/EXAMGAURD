@@ -1,6 +1,14 @@
 import express from 'express';
 import { z } from 'zod';
-import { db, hashPassword, initializeDatabase } from './db.ts';
+import {
+  dbAll,
+  dbGet,
+  dbRun,
+  dbTransaction,
+  ensureDbReady,
+  getStorageMode,
+  hashPassword,
+} from './db.ts';
 import {
   authenticateUser,
   bootstrapFirstAdmin,
@@ -27,18 +35,56 @@ import { executeRecoveryForIncident } from './recovery.ts';
 import { recordHttpMetric, resetSandboxState, sandboxState, triggerSandboxFault } from './simulationState.ts';
 import type { FaultType } from './types.ts';
 
-export function createApp(): express.Express {
-  initializeDatabase();
+let baselineSeeded = false;
 
+export function createApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  // Ensure DB schema + initial seed + baseline snapshot exist before handling any request
+  app.use(async (_req, _res, next) => {
+    try {
+      await ensureDbReady();
+      if (!baselineSeeded) {
+        const metricCount = await dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM monitoring_metrics');
+        if (Number(metricCount?.cnt ?? 0) === 0) {
+          const initial = await collectMonitoringSnapshot();
+          await persistMonitoringSnapshot(initial);
+        }
+        baselineSeeded = true;
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Same-origin / explicit CORS safeguard (no wildcard on authenticated routes)
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    const appUrl = process.env.APP_URL?.trim();
-    if (origin && (origin.includes('localhost') || origin.includes('127.0.0.1') || (appUrl && origin === appUrl))) {
+    const appUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
+    const vercelUrl = process.env.VERCEL_URL?.trim() ? `https://${process.env.VERCEL_URL.trim()}` : '';
+    const vercelProdUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim()
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
+      : '';
+    const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '').toString();
+    const allowedExtras = (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    const isAllowed =
+      Boolean(origin) &&
+      (origin!.includes('localhost') ||
+        origin!.includes('127.0.0.1') ||
+        (appUrl && origin === appUrl) ||
+        (vercelUrl && origin === vercelUrl) ||
+        (vercelProdUrl && origin === vercelProdUrl) ||
+        (hostHeader && (origin === `https://${hostHeader}` || origin === `http://${hostHeader}`)) ||
+        allowedExtras.includes(origin!));
+
+    if (isAllowed && origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
@@ -65,12 +111,13 @@ export function createApp(): express.Express {
 
   // ==================== HEALTH & PROMETHEUS ====================
 
-  app.get('/health', (_req, res) => {
-    const snapshot = collectMonitoringSnapshot();
+  app.get('/health', async (_req, res) => {
+    const snapshot = await collectMonitoringSnapshot();
     const healthy = snapshot.availabilityPercent >= 95 && snapshot.dbConnected;
     res.status(healthy ? 200 : 503).json({
       status: healthy ? 'healthy' : 'unhealthy',
       service: 'examguard-ai',
+      storageMode: getStorageMode(),
       timestamp: snapshot.timestamp,
       availabilityPercent: snapshot.availabilityPercent,
       isSimulatedFault: snapshot.isSimulated,
@@ -78,12 +125,13 @@ export function createApp(): express.Express {
     });
   });
 
-  app.get('/health/ready', (_req, res) => {
-    const dbCheck = measureDbQueryLatency();
-    const snapshot = collectMonitoringSnapshot();
+  app.get('/health/ready', async (_req, res) => {
+    const dbCheck = await measureDbQueryLatency();
+    const snapshot = await collectMonitoringSnapshot();
     const ready = dbCheck.connected && snapshot.dbConnected && snapshot.availabilityPercent >= 95;
     res.status(ready ? 200 : 503).json({
       ready,
+      storageMode: getStorageMode(),
       database: dbCheck.connected && snapshot.dbConnected ? 'connected' : 'disconnected',
       dbLatencyMs: dbCheck.latencyMs,
       activeReplicas: snapshot.activeReplicas,
@@ -91,19 +139,19 @@ export function createApp(): express.Express {
     });
   });
 
-  app.get('/metrics', (_req, res) => {
-    const snapshot = collectMonitoringSnapshot();
+  app.get('/metrics', async (_req, res) => {
+    const snapshot = await collectMonitoringSnapshot();
     res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
     res.send(buildPrometheusMetrics(snapshot));
   });
 
   // ==================== AUTHENTICATION ====================
 
-  app.get('/api/auth/admin-status', (_req, res) => {
-    res.json(getAdminClaimStatus());
+  app.get('/api/auth/admin-status', async (_req, res) => {
+    res.json(await getAdminClaimStatus());
   });
 
-  app.post('/api/auth/bootstrap-admin', rateLimit(10, 60_000), (req, res) => {
+  app.post('/api/auth/bootstrap-admin', rateLimit(10, 60_000), async (req, res) => {
     const schema = z.object({
       username: z.string().min(3).max(60),
       email: z.string().email(),
@@ -116,7 +164,7 @@ export function createApp(): express.Express {
       return;
     }
 
-    const result = bootstrapFirstAdmin(parsed.data);
+    const result = await bootstrapFirstAdmin(parsed.data);
     if (!result.ok) {
       res.status(409).json({ error: result.error });
       return;
@@ -126,7 +174,7 @@ export function createApp(): express.Express {
     res.status(201).json({ token, user: result.user });
   });
 
-  app.post('/api/auth/login', rateLimit(25, 60_000), (req, res) => {
+  app.post('/api/auth/login', rateLimit(25, 60_000), async (req, res) => {
     const schema = z.object({
       identifier: z.string().min(1).max(120),
       password: z.string().min(1).max(128),
@@ -138,9 +186,9 @@ export function createApp(): express.Express {
       return;
     }
 
-    const user = authenticateUser(parsed.data.identifier, parsed.data.password);
+    const user = await authenticateUser(parsed.data.identifier, parsed.data.password);
     if (!user) {
-      writeAuditLog({
+      await writeAuditLog({
         actorUserId: null,
         actorRole: 'ANONYMOUS',
         action: 'LOGIN_FAILED',
@@ -158,7 +206,7 @@ export function createApp(): express.Express {
     }
 
     const token = signAuthToken(user);
-    writeAuditLog({
+    await writeAuditLog({
       actorUserId: user.id,
       actorRole: user.role,
       action: 'LOGIN_SUCCESS',
@@ -170,10 +218,10 @@ export function createApp(): express.Express {
     res.json({ token, user });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
     if (req.authUser) {
-      revokeToken(req.authUser.jti);
-      writeAuditLog({
+      await revokeToken(req.authUser.jti);
+      await writeAuditLog({
         actorUserId: req.authUser.id,
         actorRole: req.authUser.role,
         action: 'LOGOUT',
@@ -220,14 +268,13 @@ export function createApp(): express.Express {
   app.get('/api/students/me', requireAuth, async (req: AuthenticatedRequest, res) => {
     if (!(await applySimulatedPortalBehavior(res))) return;
 
-    const student = db
-      .prepare(`
-        SELECT s.*, u.email, u.username
-        FROM students s
-        JOIN users u ON u.id = s.user_id
-        WHERE s.user_id = ?
-      `)
-      .get(req.authUser!.id);
+    const student = await dbGet(
+      `SELECT s.*, u.email, u.username
+       FROM students s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.user_id = ?`,
+      req.authUser!.id
+    );
 
     if (!student) {
       res.status(404).json({ error: 'Student profile not found for this account.' });
@@ -239,18 +286,17 @@ export function createApp(): express.Express {
   app.get('/api/results', requireAuth, async (req: AuthenticatedRequest, res) => {
     if (!(await applySimulatedPortalBehavior(res))) return;
 
-    const student = db
-      .prepare('SELECT id, register_number, full_name, department, current_semester, cgpa FROM students WHERE user_id = ?')
-      .get(req.authUser!.id) as
-      | {
-          id: number;
-          register_number: string;
-          full_name: string;
-          department: string;
-          current_semester: number;
-          cgpa: number;
-        }
-      | undefined;
+    const student = await dbGet<{
+      id: number;
+      register_number: string;
+      full_name: string;
+      department: string;
+      current_semester: number;
+      cgpa: number;
+    }>(
+      'SELECT id, register_number, full_name, department, current_semester, cgpa FROM students WHERE user_id = ?',
+      req.authUser!.id
+    );
 
     if (!student) {
       res.status(404).json({ error: 'Student academic record not found.' });
@@ -259,24 +305,23 @@ export function createApp(): express.Express {
 
     const semParam = req.query.semester ? Number(req.query.semester) : null;
     const results = semParam
-      ? db
-          .prepare(`
-            SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
-            FROM examination_results r
-            JOIN subjects sub ON sub.id = r.subject_id
-            WHERE r.student_id = ? AND r.semester = ?
-            ORDER BY sub.subject_code ASC
-          `)
-          .all(student.id, semParam)
-      : db
-          .prepare(`
-            SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
-            FROM examination_results r
-            JOIN subjects sub ON sub.id = r.subject_id
-            WHERE r.student_id = ?
-            ORDER BY r.semester DESC, sub.subject_code ASC
-          `)
-          .all(student.id);
+      ? await dbAll(
+          `SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
+           FROM examination_results r
+           JOIN subjects sub ON sub.id = r.subject_id
+           WHERE r.student_id = ? AND r.semester = ?
+           ORDER BY sub.subject_code ASC`,
+          student.id,
+          semParam
+        )
+      : await dbAll(
+          `SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
+           FROM examination_results r
+           JOIN subjects sub ON sub.id = r.subject_id
+           WHERE r.student_id = ?
+           ORDER BY r.semester DESC, sub.subject_code ASC`,
+          student.id
+        );
 
     res.json({ student, results });
   });
@@ -290,22 +335,23 @@ export function createApp(): express.Express {
       return;
     }
 
-    const student = db.prepare('SELECT id FROM students WHERE user_id = ?').get(req.authUser!.id) as
-      | { id: number }
-      | undefined;
+    const student = await dbGet<{ id: number }>(
+      'SELECT id FROM students WHERE user_id = ?',
+      req.authUser!.id
+    );
     if (!student) {
       res.status(404).json({ error: 'Student record not found.' });
       return;
     }
 
-    const row = db
-      .prepare(`
-        SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
-        FROM examination_results r
-        JOIN subjects sub ON sub.id = r.subject_id
-        WHERE r.id = ? AND r.student_id = ?
-      `)
-      .get(resultId, student.id);
+    const row = await dbGet(
+      `SELECT r.*, sub.subject_code, sub.subject_name, sub.credits, sub.max_internal, sub.max_external
+       FROM examination_results r
+       JOIN subjects sub ON sub.id = r.subject_id
+       WHERE r.id = ? AND r.student_id = ?`,
+      resultId,
+      student.id
+    );
 
     if (!row) {
       res.status(404).json({ error: 'Examination result not found.' });
@@ -321,46 +367,44 @@ export function createApp(): express.Express {
     '/api/monitoring/overview',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      const snapshot = collectMonitoringSnapshot();
-      const activeIncidentsRow = db
-        .prepare("SELECT COUNT(*) as cnt FROM incidents WHERE status NOT IN ('RESOLVED')")
-        .get() as { cnt: number };
-      const resolvedIncidentsRow = db
-        .prepare("SELECT COUNT(*) as cnt FROM incidents WHERE status = 'RESOLVED'")
-        .get() as { cnt: number };
-      const recoveryStats = db
-        .prepare(`
-          SELECT
-            COUNT(*) as total,
-            SUM(CASE WHEN execution_status = 'SUCCESS' THEN 1 ELSE 0 END) as success_count
-          FROM recovery_history
-        `)
-        .get() as { total: number; success_count: number | null };
+    async (_req, res) => {
+      const snapshot = await collectMonitoringSnapshot();
+      const activeIncidentsRow = await dbGet<{ cnt: number }>(
+        "SELECT COUNT(*) as cnt FROM incidents WHERE status NOT IN ('RESOLVED')"
+      );
+      const resolvedIncidentsRow = await dbGet<{ cnt: number }>(
+        "SELECT COUNT(*) as cnt FROM incidents WHERE status = 'RESOLVED'"
+      );
+      const recoveryStats = await dbGet<{ total: number; success_count: number | null }>(`
+        SELECT
+          COUNT(*) as total,
+          SUM(CASE WHEN execution_status = 'SUCCESS' THEN 1 ELSE 0 END) as success_count
+        FROM recovery_history
+      `);
 
-      const recentLogs = db
-        .prepare('SELECT * FROM application_logs ORDER BY id DESC LIMIT 12')
-        .all();
+      const recentLogs = await dbAll('SELECT * FROM application_logs ORDER BY id DESC LIMIT 12');
 
+      const totalRec = Number(recoveryStats?.total ?? 0);
+      const successCount = Number(recoveryStats?.success_count ?? 0);
       const recoverySuccessRate =
-        recoveryStats.total > 0
-          ? Number((((recoveryStats.success_count ?? 0) / recoveryStats.total) * 100).toFixed(1))
-          : 100.0;
+        totalRec > 0 ? Number(((successCount / totalRec) * 100).toFixed(1)) : 100.0;
 
+      const activeCnt = Number(activeIncidentsRow?.cnt ?? 0);
       const overallStatus =
         !snapshot.dbConnected || snapshot.availabilityPercent < 50
           ? 'CRITICAL'
-          : snapshot.cpuPercent >= 80 || snapshot.apiResponseMs >= 450 || activeIncidentsRow.cnt > 0
+          : snapshot.cpuPercent >= 80 || snapshot.apiResponseMs >= 450 || activeCnt > 0
           ? 'DEGRADED'
           : 'HEALTHY';
 
       res.json({
         overallStatus,
+        storageMode: getStorageMode(),
         snapshot,
         counts: {
-          activeIncidents: activeIncidentsRow.cnt,
-          resolvedIncidents: resolvedIncidentsRow.cnt,
-          totalRecoveries: recoveryStats.total,
+          activeIncidents: activeCnt,
+          resolvedIncidents: Number(resolvedIncidentsRow?.cnt ?? 0),
+          totalRecoveries: totalRec,
           recoverySuccessRate,
         },
         recentLogs,
@@ -375,8 +419,8 @@ export function createApp(): express.Express {
     '/api/monitoring/metrics',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      res.json({ snapshot: collectMonitoringSnapshot() });
+    async (_req, res) => {
+      res.json({ snapshot: await collectMonitoringSnapshot() });
     }
   );
 
@@ -384,12 +428,11 @@ export function createApp(): express.Express {
     '/api/monitoring/history',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req, res) => {
+    async (req, res) => {
       const limit = Math.min(120, Math.max(10, Number(req.query.limit) || 40));
-      const rows = db
-        .prepare('SELECT * FROM monitoring_metrics ORDER BY id DESC LIMIT ?')
-        .all(limit)
-        .reverse();
+      const rows = (
+        await dbAll('SELECT * FROM monitoring_metrics ORDER BY id DESC LIMIT ?', limit)
+      ).reverse();
       res.json({ history: rows });
     }
   );
@@ -398,13 +441,11 @@ export function createApp(): express.Express {
     '/api/monitoring/logs',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req, res) => {
+    async (req, res) => {
       const level = typeof req.query.level === 'string' ? req.query.level : null;
       const rows = level
-        ? db
-            .prepare('SELECT * FROM application_logs WHERE level = ? ORDER BY id DESC LIMIT 60')
-            .all(level)
-        : db.prepare('SELECT * FROM application_logs ORDER BY id DESC LIMIT 60').all();
+        ? await dbAll('SELECT * FROM application_logs WHERE level = ? ORDER BY id DESC LIMIT 60', level)
+        : await dbAll('SELECT * FROM application_logs ORDER BY id DESC LIMIT 60');
       res.json({ logs: rows });
     }
   );
@@ -413,7 +454,7 @@ export function createApp(): express.Express {
     '/api/monitoring/stream',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req, res) => {
+    async (req, res) => {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
@@ -423,7 +464,7 @@ export function createApp(): express.Express {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
 
-      send('snapshot', collectMonitoringSnapshot());
+      send('snapshot', await collectMonitoringSnapshot());
 
       const unsubscribe = subscribeTelemetry((event, data) => {
         send(event, data);
@@ -446,9 +487,13 @@ export function createApp(): express.Express {
     '/api/incidents',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req, res) => {
-      const status = typeof req.query.status === 'string' && req.query.status !== 'ALL' ? req.query.status : null;
-      const severity = typeof req.query.severity === 'string' && req.query.severity !== 'ALL' ? req.query.severity : null;
+    async (req, res) => {
+      const status =
+        typeof req.query.status === 'string' && req.query.status !== 'ALL' ? req.query.status : null;
+      const severity =
+        typeof req.query.severity === 'string' && req.query.severity !== 'ALL'
+          ? req.query.severity
+          : null;
 
       let sql = `
         SELECT i.*,
@@ -471,7 +516,7 @@ export function createApp(): express.Express {
       }
       sql += ' ORDER BY i.id DESC LIMIT 100';
 
-      const rows = db.prepare(sql).all(...params);
+      const rows = await dbAll(sql, ...params);
       res.json({ incidents: rows });
     }
   );
@@ -480,35 +525,36 @@ export function createApp(): express.Express {
     '/api/incidents/:incidentId',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req, res) => {
+    async (req, res) => {
       const incidentId = Number(req.params.incidentId);
       if (!Number.isInteger(incidentId)) {
         res.status(400).json({ error: 'Invalid incident ID.' });
         return;
       }
 
-      const incident = db.prepare('SELECT * FROM incidents WHERE id = ?').get(incidentId);
+      const incident = await dbGet('SELECT * FROM incidents WHERE id = ?', incidentId);
       if (!incident) {
         res.status(404).json({ error: 'Incident not found.' });
         return;
       }
 
-      const analyses = db
-        .prepare('SELECT * FROM ai_analyses WHERE incident_id = ? ORDER BY id DESC')
-        .all(incidentId);
-      const recoveries = db
-        .prepare(`
-          SELECT rh.*, ra.display_name, ra.risk_level, u.username as executed_by_username
-          FROM recovery_history rh
-          JOIN recovery_actions ra ON ra.action_code = rh.action_code
-          LEFT JOIN users u ON u.id = rh.executed_by_user_id
-          WHERE rh.incident_id = ?
-          ORDER BY rh.id DESC
-        `)
-        .all(incidentId);
-      const logs = db
-        .prepare('SELECT * FROM application_logs WHERE incident_id = ? ORDER BY id DESC')
-        .all(incidentId);
+      const analyses = await dbAll(
+        'SELECT * FROM ai_analyses WHERE incident_id = ? ORDER BY id DESC',
+        incidentId
+      );
+      const recoveries = await dbAll(
+        `SELECT rh.*, ra.display_name, ra.risk_level, u.username as executed_by_username
+         FROM recovery_history rh
+         JOIN recovery_actions ra ON ra.action_code = rh.action_code
+         LEFT JOIN users u ON u.id = rh.executed_by_user_id
+         WHERE rh.incident_id = ?
+         ORDER BY rh.id DESC`,
+        incidentId
+      );
+      const logs = await dbAll(
+        'SELECT * FROM application_logs WHERE incident_id = ? ORDER BY id DESC',
+        incidentId
+      );
 
       res.json({ incident, analyses, recoveries, logs });
     }
@@ -559,27 +605,29 @@ export function createApp(): express.Express {
     '/api/incidents/:incidentId/close',
     requireAuth,
     requireRoles(['ADMIN']),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const incidentId = Number(req.params.incidentId);
       if (!Number.isInteger(incidentId)) {
         res.status(400).json({ error: 'Invalid incident ID.' });
         return;
       }
-      const incident = db.prepare('SELECT incident_code FROM incidents WHERE id = ?').get(incidentId) as
-        | { incident_code: string }
-        | undefined;
+      const incident = await dbGet<{ incident_code: string }>(
+        'SELECT incident_code FROM incidents WHERE id = ?',
+        incidentId
+      );
       if (!incident) {
         res.status(404).json({ error: 'Incident not found.' });
         return;
       }
 
       const now = new Date().toISOString();
-      db.prepare("UPDATE incidents SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, ?) WHERE id = ?").run(
+      await dbRun(
+        "UPDATE incidents SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, ?) WHERE id = ?",
         now,
         incidentId
       );
 
-      writeAuditLog({
+      await writeAuditLog({
         actorUserId: req.authUser!.id,
         actorRole: req.authUser!.role,
         action: 'INCIDENT_MANUALLY_CLOSED',
@@ -598,8 +646,8 @@ export function createApp(): express.Express {
     '/api/recovery/actions',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      const actions = db.prepare('SELECT * FROM recovery_actions ORDER BY action_code ASC').all();
+    async (_req, res) => {
+      const actions = await dbAll('SELECT * FROM recovery_actions ORDER BY action_code ASC');
       res.json({ actions });
     }
   );
@@ -661,19 +709,17 @@ export function createApp(): express.Express {
     '/api/recovery/history',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      const history = db
-        .prepare(`
-          SELECT rh.*, i.incident_code, i.title as incident_title, i.is_simulation,
-                 ra.display_name as action_name, ra.risk_level, u.username as executed_by_username
-          FROM recovery_history rh
-          JOIN incidents i ON i.id = rh.incident_id
-          JOIN recovery_actions ra ON ra.action_code = rh.action_code
-          LEFT JOIN users u ON u.id = rh.executed_by_user_id
-          ORDER BY rh.id DESC
-          LIMIT 80
-        `)
-        .all();
+    async (_req, res) => {
+      const history = await dbAll(`
+        SELECT rh.*, i.incident_code, i.title as incident_title, i.is_simulation,
+               ra.display_name as action_name, ra.risk_level, u.username as executed_by_username
+        FROM recovery_history rh
+        JOIN incidents i ON i.id = rh.incident_id
+        JOIN recovery_actions ra ON ra.action_code = rh.action_code
+        LEFT JOIN users u ON u.id = rh.executed_by_user_id
+        ORDER BY rh.id DESC
+        LIMIT 80
+      `);
       res.json({ history });
     }
   );
@@ -703,7 +749,7 @@ export function createApp(): express.Express {
     '/api/simulation/trigger',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const schema = z.object({
         faultType: z.enum([
           'CONTAINER_CRASH',
@@ -723,11 +769,11 @@ export function createApp(): express.Express {
       const faultType: FaultType = parsed.data.faultType;
       triggerSandboxFault(faultType);
 
-      const snapshot = collectMonitoringSnapshot();
-      persistMonitoringSnapshot(snapshot);
-      const incident = evaluateAnomalies(snapshot);
+      const snapshot = await collectMonitoringSnapshot();
+      await persistMonitoringSnapshot(snapshot);
+      const incident = await evaluateAnomalies(snapshot);
 
-      writeAuditLog({
+      await writeAuditLog({
         actorUserId: req.authUser!.id,
         actorRole: req.authUser!.role,
         action: 'SIMULATION_FAULT_TRIGGERED',
@@ -749,25 +795,28 @@ export function createApp(): express.Express {
     '/api/simulation/reset',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       resetSandboxState();
       const now = new Date().toISOString();
 
-      db.prepare(`
-        UPDATE incidents
-        SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, ?)
-        WHERE is_simulation = 1 AND status NOT IN ('RESOLVED')
-      `).run(now);
+      await dbRun(
+        `UPDATE incidents
+         SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, ?)
+         WHERE is_simulation = 1 AND status NOT IN ('RESOLVED')`,
+        now
+      );
 
-      const snapshot = collectMonitoringSnapshot();
-      persistMonitoringSnapshot(snapshot);
+      const snapshot = await collectMonitoringSnapshot();
+      await persistMonitoringSnapshot(snapshot);
 
-      db.prepare(`
-        INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, is_simulated)
-        VALUES (?, 'sandbox-controller', 'INFO', 'Demo sandbox environment reset to verified healthy baseline.', 200, ?, 1)
-      `).run(now, snapshot.apiResponseMs);
+      await dbRun(
+        `INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, is_simulated)
+         VALUES (?, 'sandbox-controller', 'INFO', 'Demo sandbox environment reset to verified healthy baseline.', 200, ?, 1)`,
+        now,
+        snapshot.apiResponseMs
+      );
 
-      writeAuditLog({
+      await writeAuditLog({
         actorUserId: req.authUser!.id,
         actorRole: req.authUser!.role,
         action: 'SIMULATION_RESET',
@@ -787,16 +836,14 @@ export function createApp(): express.Express {
     '/api/audit-logs',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      const logs = db
-        .prepare(`
-          SELECT al.*, u.username as actor_username
-          FROM audit_logs al
-          LEFT JOIN users u ON u.id = al.actor_user_id
-          ORDER BY al.id DESC
-          LIMIT 120
-        `)
-        .all();
+    async (_req, res) => {
+      const logs = await dbAll(`
+        SELECT al.*, u.username as actor_username
+        FROM audit_logs al
+        LEFT JOIN users u ON u.id = al.actor_user_id
+        ORDER BY al.id DESC
+        LIMIT 120
+      `);
       res.json({ logs });
     }
   );
@@ -805,11 +852,11 @@ export function createApp(): express.Express {
     '/api/settings',
     requireAuth,
     requireRoles(['ADMIN', 'SYSTEM_OPERATOR']),
-    (_req, res) => {
-      const settings = db.prepare('SELECT * FROM system_settings ORDER BY key ASC').all();
-      const operators = db
-        .prepare("SELECT id, username, email, role, full_name, is_active, created_at FROM users WHERE role IN ('ADMIN', 'SYSTEM_OPERATOR') ORDER BY id ASC")
-        .all();
+    async (_req, res) => {
+      const settings = await dbAll('SELECT * FROM system_settings ORDER BY key ASC');
+      const operators = await dbAll(
+        "SELECT id, username, email, role, full_name, is_active, created_at FROM users WHERE role IN ('ADMIN', 'SYSTEM_OPERATOR') ORDER BY id ASC"
+      );
       res.json({ settings, operators });
     }
   );
@@ -818,7 +865,7 @@ export function createApp(): express.Express {
     '/api/settings',
     requireAuth,
     requireRoles(['ADMIN']),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const schema = z.object({
         updates: z.array(z.object({ key: z.string().min(1), value: z.string().min(1) })),
       });
@@ -828,17 +875,17 @@ export function createApp(): express.Express {
         return;
       }
 
-      const updateStmt = db.prepare(
-        "UPDATE system_settings SET value = ?, updated_at = datetime('now') WHERE key = ?"
-      );
-      const tx = db.transaction((items: Array<{ key: string; value: string }>) => {
-        for (const item of items) {
-          updateStmt.run(item.value, item.key);
+      await dbTransaction(async (tx) => {
+        for (const item of parsed.data.updates) {
+          await tx.run(
+            "UPDATE system_settings SET value = ?, updated_at = datetime('now') WHERE key = ?",
+            item.value,
+            item.key
+          );
         }
       });
-      tx(parsed.data.updates);
 
-      writeAuditLog({
+      await writeAuditLog({
         actorUserId: req.authUser!.id,
         actorRole: req.authUser!.role,
         action: 'SETTINGS_UPDATED',
@@ -855,7 +902,7 @@ export function createApp(): express.Express {
     '/api/users/operators',
     requireAuth,
     requireRoles(['ADMIN']),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const schema = z.object({
         username: z.string().min(3).max(60),
         email: z.string().email(),
@@ -871,20 +918,17 @@ export function createApp(): express.Express {
 
       try {
         const pwHash = hashPassword(parsed.data.password);
-        const info = db
-          .prepare(`
-            INSERT INTO users (username, email, password_hash, role, full_name)
-            VALUES (?, ?, ?, ?, ?)
-          `)
-          .run(
-            parsed.data.username.trim(),
-            parsed.data.email.trim().toLowerCase(),
-            pwHash,
-            parsed.data.role,
-            parsed.data.fullName.trim()
-          );
+        const info = await dbRun(
+          `INSERT INTO users (username, email, password_hash, role, full_name)
+           VALUES (?, ?, ?, ?, ?)`,
+          parsed.data.username.trim(),
+          parsed.data.email.trim().toLowerCase(),
+          pwHash,
+          parsed.data.role,
+          parsed.data.fullName.trim()
+        );
 
-        writeAuditLog({
+        await writeAuditLog({
           actorUserId: req.authUser!.id,
           actorRole: req.authUser!.role,
           action: 'OPERATOR_CREATED',
@@ -893,12 +937,18 @@ export function createApp(): express.Express {
           ipAddress: req.ip,
         });
 
-        res.status(201).json({ id: Number(info.lastInsertRowid) });
+        res.status(201).json({ id: info.lastInsertRowid });
       } catch {
         res.status(409).json({ error: 'Username or email already exists.' });
       }
     }
   );
+
+  // Safe JSON error handler for unexpected server errors
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled API error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  });
 
   return app;
 }

@@ -1,6 +1,6 @@
 import os from 'node:os';
 import fs from 'node:fs';
-import { db } from './db.ts';
+import { dbGet, dbRun } from './db.ts';
 import { sandboxState } from './simulationState.ts';
 import type { MonitoringSnapshot } from './types.ts';
 
@@ -43,10 +43,10 @@ function sampleDiskPercent(): number {
   }
 }
 
-export function measureDbQueryLatency(): { connected: boolean; latencyMs: number } {
+export async function measureDbQueryLatency(): Promise<{ connected: boolean; latencyMs: number }> {
   const start = performance.now();
   try {
-    db.prepare('SELECT 1 as ok').get();
+    await dbGet('SELECT 1 as ok');
     const elapsed = Number((performance.now() - start).toFixed(2));
     return { connected: true, latencyMs: elapsed };
   } catch {
@@ -54,14 +54,14 @@ export function measureDbQueryLatency(): { connected: boolean; latencyMs: number
   }
 }
 
-export function collectMonitoringSnapshot(): MonitoringSnapshot {
+export async function collectMonitoringSnapshot(): Promise<MonitoringSnapshot> {
   const nowIso = new Date().toISOString();
   const realCpu = sampleRealCpuPercent();
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const realMemPercent = totalMem > 0 ? Number((((totalMem - freeMem) / totalMem) * 100).toFixed(1)) : 45;
   const realDisk = sampleDiskPercent();
-  const dbProbe = measureDbQueryLatency();
+  const dbProbe = await measureDbQueryLatency();
 
   const avgRecentLatency =
     sandboxState.recentLatenciesMs.length > 0
@@ -88,7 +88,7 @@ export function collectMonitoringSnapshot(): MonitoringSnapshot {
   const isSimulated = fault !== null;
 
   if (fault === 'HIGH_CPU') {
-    cpuPercent = Number((94.2 + (Math.sin(Date.now() / 1000) * 2.1)).toFixed(1));
+    cpuPercent = Number((94.2 + Math.sin(Date.now() / 1000) * 2.1).toFixed(1));
     memoryPercent = Math.min(96, Math.max(memoryPercent, 79.4));
     apiResponseMs = Math.max(apiResponseMs, 640);
   } else if (fault === 'HIGH_LATENCY') {
@@ -140,15 +140,14 @@ export function collectMonitoringSnapshot(): MonitoringSnapshot {
   };
 }
 
-export function persistMonitoringSnapshot(s: MonitoringSnapshot): void {
-  db.prepare(`
-    INSERT INTO monitoring_metrics (
+export async function persistMonitoringSnapshot(s: MonitoringSnapshot): Promise<void> {
+  await dbRun(
+    `INSERT INTO monitoring_metrics (
       timestamp, cpu_percent, memory_percent, disk_percent,
       network_rx_kbps, network_tx_kbps, api_response_ms, request_rate_rpm,
       total_requests, http_4xx, http_5xx, error_rate_percent,
       db_connected, db_latency_ms, availability_percent, is_simulated
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     s.timestamp,
     s.cpuPercent,
     s.memoryPercent,
@@ -167,11 +166,10 @@ export function persistMonitoringSnapshot(s: MonitoringSnapshot): void {
     s.isSimulated ? 1 : 0
   );
 
-  // Retain latest 300 metric samples to keep DB compact
-  db.prepare(`
+  await dbRun(`
     DELETE FROM monitoring_metrics
     WHERE id NOT IN (SELECT id FROM monitoring_metrics ORDER BY id DESC LIMIT 300)
-  `).run();
+  `);
 }
 
 export function buildPrometheusMetrics(s: MonitoringSnapshot): string {

@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { apiRequest } from '../../services/api';
+import { apiRequest, resolveApiUrl } from '../../services/api';
 import { useTelemetryStream } from '../../hooks/useTelemetryStream';
 import { StatusLabel } from '../../components/StatusBadge';
 import type {
@@ -56,6 +56,14 @@ export function AdminOverviewPage() {
   useEffect(() => {
     void loadOverview();
   }, [loadOverview, lastIncidentEvent]);
+
+  useEffect(() => {
+    if (streamConnected) return;
+    const timer = setInterval(() => {
+      void loadOverview();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [streamConnected, loadOverview]);
 
   useEffect(() => {
     if (!liveSnapshot) return;
@@ -301,7 +309,7 @@ export function LiveMonitoringPage() {
       apiRequest<{ logs: ApplicationLogRow[] }>(
         levelFilter === 'ALL' ? '/api/monitoring/logs' : `/api/monitoring/logs?level=${levelFilter}`
       ),
-      fetch('/metrics').then((r) => r.text()),
+      fetch(resolveApiUrl('/metrics')).then((r) => r.text()),
     ]);
     setSnapshot(mRes.snapshot);
     setLogs(lRes.logs);

@@ -1,13 +1,215 @@
-import Database from 'better-sqlite3';
+import { createClient, type Client, type InValue } from '@libsql/client/web';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
-const DB_PATH = path.resolve(process.cwd(), 'examguard.db');
+export type StorageMode = 'turso-persistent' | 'local-sqlite' | 'ephemeral-tmp';
 
-export const db = new Database(DB_PATH);
+export interface DbQueryRunner {
+  get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
+  run(sql: string, ...params: unknown[]): Promise<{ lastInsertRowid: number; changes: number }>;
+}
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+interface LocalSqliteDb {
+  pragma: (cmd: string) => unknown;
+  exec: (sql: string) => void;
+  prepare: (sql: string) => {
+    get: (...params: unknown[]) => unknown;
+    all: (...params: unknown[]) => unknown[];
+    run: (...params: unknown[]) => { lastInsertRowid: number | bigint; changes: number };
+  };
+  close: () => void;
+}
+
+let libsqlClient: Client | null = null;
+let localDb: LocalSqliteDb | null = null;
+let resolvedStorageMode: StorageMode | null = null;
+let initPromise: Promise<void> | null = null;
+
+function resolveLocalDbPath(): { dbPath: string; isEphemeral: boolean } {
+  const configured = process.env.DATABASE_PATH?.trim();
+  if (configured) {
+    return { dbPath: path.resolve(configured), isEphemeral: configured.startsWith('/tmp') };
+  }
+  if (process.env.VERCEL === '1' || process.env.VERCEL_ENV) {
+    return { dbPath: path.join('/tmp', 'examguard.db'), isEphemeral: true };
+  }
+  try {
+    fs.accessSync(process.cwd(), fs.constants.W_OK);
+    return { dbPath: path.resolve(process.cwd(), 'examguard.db'), isEphemeral: false };
+  } catch {
+    return { dbPath: path.join('/tmp', 'examguard.db'), isEphemeral: true };
+  }
+}
+
+export function getStorageMode(): StorageMode {
+  if (resolvedStorageMode) return resolvedStorageMode;
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  if (tursoUrl) {
+    resolvedStorageMode = 'turso-persistent';
+    return resolvedStorageMode;
+  }
+  const { isEphemeral } = resolveLocalDbPath();
+  resolvedStorageMode = isEphemeral ? 'ephemeral-tmp' : 'local-sqlite';
+  return resolvedStorageMode;
+}
+
+async function getBackend(): Promise<
+  | { kind: 'turso'; client: Client }
+  | { kind: 'local'; sqlite: LocalSqliteDb }
+> {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  if (tursoUrl) {
+    if (!libsqlClient) {
+      resolvedStorageMode = 'turso-persistent';
+      libsqlClient = createClient({
+        url: tursoUrl,
+        authToken: process.env.TURSO_AUTH_TOKEN?.trim() || undefined,
+      });
+    }
+    return { kind: 'turso', client: libsqlClient };
+  }
+
+  if (!localDb) {
+    const { default: Database } = await import('better-sqlite3');
+    const { dbPath, isEphemeral } = resolveLocalDbPath();
+    resolvedStorageMode = isEphemeral ? 'ephemeral-tmp' : 'local-sqlite';
+    const instance = new Database(dbPath) as unknown as LocalSqliteDb;
+    instance.pragma('journal_mode = WAL');
+    instance.pragma('busy_timeout = 5000');
+    instance.pragma('foreign_keys = ON');
+    localDb = instance;
+  }
+
+  return { kind: 'local', sqlite: localDb };
+}
+
+function toLibsqlArgs(params: unknown[]): InValue[] {
+  return params.map((p) => (p === undefined ? null : (p as InValue)));
+}
+
+export async function dbGet<T = Record<string, unknown>>(
+  sql: string,
+  ...params: unknown[]
+): Promise<T | undefined> {
+  const backend = await getBackend();
+  if (backend.kind === 'turso') {
+    const res = await backend.client.execute({ sql, args: toLibsqlArgs(params) });
+    return (res.rows[0] as unknown as T) ?? undefined;
+  }
+  return backend.sqlite.prepare(sql).get(...params) as T | undefined;
+}
+
+export async function dbAll<T = Record<string, unknown>>(
+  sql: string,
+  ...params: unknown[]
+): Promise<T[]> {
+  const backend = await getBackend();
+  if (backend.kind === 'turso') {
+    const res = await backend.client.execute({ sql, args: toLibsqlArgs(params) });
+    return res.rows as unknown as T[];
+  }
+  return backend.sqlite.prepare(sql).all(...params) as T[];
+}
+
+export async function dbRun(
+  sql: string,
+  ...params: unknown[]
+): Promise<{ lastInsertRowid: number; changes: number }> {
+  const backend = await getBackend();
+  if (backend.kind === 'turso') {
+    const res = await backend.client.execute({ sql, args: toLibsqlArgs(params) });
+    return {
+      lastInsertRowid: Number(res.lastInsertRowid ?? 0),
+      changes: res.rowsAffected,
+    };
+  }
+  const info = backend.sqlite.prepare(sql).run(...params);
+  return {
+    lastInsertRowid: Number(info.lastInsertRowid),
+    changes: info.changes,
+  };
+}
+
+export async function dbExec(sql: string): Promise<void> {
+  const backend = await getBackend();
+  if (backend.kind === 'turso') {
+    await backend.client.executeMultiple(sql);
+    return;
+  }
+  backend.sqlite.exec(sql);
+}
+
+export async function dbTransaction<T>(fn: (tx: DbQueryRunner) => Promise<T>): Promise<T> {
+  const backend = await getBackend();
+  if (backend.kind === 'turso') {
+    const tx = await backend.client.transaction('write');
+    const runner: DbQueryRunner = {
+      async get<R>(sql: string, ...params: unknown[]): Promise<R | undefined> {
+        const res = await tx.execute({ sql, args: toLibsqlArgs(params) });
+        return (res.rows[0] as unknown as R) ?? undefined;
+      },
+      async all<R>(sql: string, ...params: unknown[]): Promise<R[]> {
+        const res = await tx.execute({ sql, args: toLibsqlArgs(params) });
+        return res.rows as unknown as R[];
+      },
+      async run(sql: string, ...params: unknown[]) {
+        const res = await tx.execute({ sql, args: toLibsqlArgs(params) });
+        return {
+          lastInsertRowid: Number(res.lastInsertRowid ?? 0),
+          changes: res.rowsAffected,
+        };
+      },
+    };
+    try {
+      const result = await fn(runner);
+      await tx.commit();
+      return result;
+    } catch (err) {
+      await tx.rollback();
+      throw err;
+    }
+  }
+
+  backend.sqlite.exec('BEGIN IMMEDIATE');
+  const runner: DbQueryRunner = {
+    async get<R>(sql: string, ...params: unknown[]) {
+      return backend.sqlite.prepare(sql).get(...params) as R | undefined;
+    },
+    async all<R>(sql: string, ...params: unknown[]) {
+      return backend.sqlite.prepare(sql).all(...params) as R[];
+    },
+    async run(sql: string, ...params: unknown[]) {
+      const info = backend.sqlite.prepare(sql).run(...params);
+      return {
+        lastInsertRowid: Number(info.lastInsertRowid),
+        changes: info.changes,
+      };
+    },
+  };
+  try {
+    const result = await fn(runner);
+    backend.sqlite.exec('COMMIT');
+    return result;
+  } catch (err) {
+    backend.sqlite.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export async function closeDb(): Promise<void> {
+  if (libsqlClient) {
+    libsqlClient.close();
+    libsqlClient = null;
+  }
+  if (localDb) {
+    localDb.close();
+    localDb = null;
+  }
+  initPromise = null;
+  resolvedStorageMode = null;
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -26,8 +228,20 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 
-export function initializeDatabase(): void {
-  db.exec(`
+export function ensureDbReady(): Promise<void> {
+  if (!initPromise) {
+    initPromise = initializeDatabase().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+export async function initializeDatabase(): Promise<void> {
+  await dbExec(`
+    PRAGMA foreign_keys = ON;
+
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE,
@@ -201,15 +415,12 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp);
   `);
 
-  seedInitialData();
+  await seedInitialData();
 }
 
-function seedInitialData(): void {
-  const settingsCount = db.prepare('SELECT COUNT(*) as cnt FROM system_settings').get() as { cnt: number };
-  if (settingsCount.cnt === 0) {
-    const insertSetting = db.prepare(
-      'INSERT INTO system_settings (key, value, description) VALUES (?, ?, ?)'
-    );
+async function seedInitialData(): Promise<void> {
+  const settingsCount = (await dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM system_settings')) ?? { cnt: 0 };
+  if (Number(settingsCount.cnt) === 0) {
     const defaultSettings: Array<[string, string, string]> = [
       ['cpu_threshold_high', '80', 'CPU percentage threshold for HIGH severity anomaly detection'],
       ['cpu_threshold_critical', '92', 'CPU percentage threshold for CRITICAL severity anomaly detection'],
@@ -221,82 +432,78 @@ function seedInitialData(): void {
       ['circuit_breaker_max_failures', '2', 'Maximum consecutive failed recoveries before tripping circuit breaker'],
     ];
     for (const [k, v, d] of defaultSettings) {
-      insertSetting.run(k, v, d);
+      await dbRun('INSERT OR IGNORE INTO system_settings (key, value, description) VALUES (?, ?, ?)', k, v, d);
     }
   }
 
-  const actionsCount = db.prepare('SELECT COUNT(*) as cnt FROM recovery_actions').get() as { cnt: number };
-  if (actionsCount.cnt === 0) {
-    const insertAction = db.prepare(`
-      INSERT INTO recovery_actions
-      (action_code, display_name, description, target_service, risk_level, requires_approval, cooldown_seconds, max_retries, is_allowlisted)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `);
+  const actionsCount = (await dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM recovery_actions')) ?? { cnt: 0 };
+  if (Number(actionsCount.cnt) === 0) {
+    const actions: Array<[string, string, string, string, string, number, number, number]> = [
+      [
+        'RESTART_PORTAL_CONTAINER',
+        'Restart Portal Application Container',
+        'Gracefully cycles the isolated student examination portal service worker container and re-registers health probes.',
+        'student-portal-api',
+        'MEDIUM',
+        1,
+        20,
+        2,
+      ],
+      [
+        'RESTART_API_WORKER',
+        'Restart Unhealthy API Worker',
+        'Restarts stalled FastAPI/Express worker threads handling result query endpoints without dropping DB state.',
+        'student-portal-api',
+        'LOW',
+        0,
+        15,
+        3,
+      ],
+      [
+        'RECYCLE_DB_POOL',
+        'Recycle Database Connection Pool',
+        'Flushes stale or exhausted PostgreSQL/SQLite pool connections and establishes fresh verified connections.',
+        'postgres-pool',
+        'LOW',
+        0,
+        15,
+        3,
+      ],
+      [
+        'SCALE_PORTAL_REPLICAS',
+        'Scale Portal Worker Replicas',
+        'Horizontally scales application worker replicas from 2 to 4 instances to absorb peak result-day CPU/latency load.',
+        'student-portal-api',
+        'LOW',
+        0,
+        25,
+        2,
+      ],
+      [
+        'ROLLBACK_DEPLOYMENT',
+        'Roll Back Problematic Deployment',
+        'Reverts the application service to the previous verified stable release digest using predefined rollback manifest.',
+        'deployment-controller',
+        'HIGH',
+        1,
+        45,
+        1,
+      ],
+    ];
 
-    insertAction.run(
-      'RESTART_PORTAL_CONTAINER',
-      'Restart Portal Application Container',
-      'Gracefully cycles the isolated student examination portal service worker container and re-registers health probes.',
-      'student-portal-api',
-      'MEDIUM',
-      1,
-      20,
-      2
-    );
-    insertAction.run(
-      'RESTART_API_WORKER',
-      'Restart Unhealthy API Worker',
-      'Restarts stalled FastAPI/Express worker threads handling result query endpoints without dropping DB state.',
-      'student-portal-api',
-      'LOW',
-      0,
-      15,
-      3
-    );
-    insertAction.run(
-      'RECYCLE_DB_POOL',
-      'Recycle Database Connection Pool',
-      'Flushes stale or exhausted PostgreSQL/SQLite pool connections and establishes fresh verified connections.',
-      'postgres-pool',
-      'LOW',
-      0,
-      15,
-      3
-    );
-    insertAction.run(
-      'SCALE_PORTAL_REPLICAS',
-      'Scale Portal Worker Replicas',
-      'Horizontally scales application worker replicas from 2 to 4 instances to absorb peak result-day CPU/latency load.',
-      'student-portal-api',
-      'LOW',
-      0,
-      25,
-      2
-    );
-    insertAction.run(
-      'ROLLBACK_DEPLOYMENT',
-      'Roll Back Problematic Deployment',
-      'Reverts the application service to the previous verified stable release digest using predefined rollback manifest.',
-      'deployment-controller',
-      'HIGH',
-      1,
-      45,
-      1
-    );
+    for (const a of actions) {
+      await dbRun(
+        `INSERT OR IGNORE INTO recovery_actions
+         (action_code, display_name, description, target_service, risk_level, requires_approval, cooldown_seconds, max_retries, is_allowlisted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        ...a
+      );
+    }
   }
 
-  const studentCount = db.prepare('SELECT COUNT(*) as cnt FROM students').get() as { cnt: number };
-  if (studentCount.cnt === 0) {
+  const studentCount = (await dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM students')) ?? { cnt: 0 };
+  if (Number(studentCount.cnt) === 0) {
     const demoPasswordHash = hashPassword('Student@2026');
-    const insertUser = db.prepare(`
-      INSERT INTO users (username, email, password_hash, role, full_name)
-      VALUES (?, ?, ?, 'STUDENT', ?)
-    `);
-    const insertStudent = db.prepare(`
-      INSERT INTO students (user_id, register_number, full_name, department, current_semester, academic_year, batch, cgpa, advisor)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
     const studentsSeed = [
       {
         reg: 'REG2026CSE001',
@@ -346,8 +553,17 @@ function seedInitialData(): void {
 
     const studentIds: Record<string, number> = {};
     for (const s of studentsSeed) {
-      const uRes = insertUser.run(s.reg, s.email, demoPasswordHash, s.name);
-      const sRes = insertStudent.run(
+      const uRes = await dbRun(
+        `INSERT INTO users (username, email, password_hash, role, full_name)
+         VALUES (?, ?, ?, 'STUDENT', ?)`,
+        s.reg,
+        s.email,
+        demoPasswordHash,
+        s.name
+      );
+      const sRes = await dbRun(
+        `INSERT INTO students (user_id, register_number, full_name, department, current_semester, academic_year, batch, cgpa, advisor)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         uRes.lastInsertRowid,
         s.reg,
         s.name,
@@ -358,32 +574,23 @@ function seedInitialData(): void {
         s.cgpa,
         s.advisor
       );
-      studentIds[s.reg] = Number(sRes.lastInsertRowid);
+      studentIds[s.reg] = sRes.lastInsertRowid;
     }
 
-    const insertSubject = db.prepare(`
-      INSERT INTO subjects (subject_code, subject_name, department, semester, credits, max_internal, max_external)
-      VALUES (?, ?, ?, ?, ?, 40, 60)
-    `);
-
     const subjectsSeed = [
-      // Semester 5 CSE
       ['CS3501', 'Compiler Design', 'Computer Science & Engineering', 5, 4],
       ['CS3502', 'Computer Networks', 'Computer Science & Engineering', 5, 4],
       ['CS3503', 'Distributed Systems', 'Computer Science & Engineering', 5, 3],
       ['CS3504', 'Software Engineering & DevOps', 'Computer Science & Engineering', 5, 3],
-      // Semester 6 CSE
       ['CS3601', 'Cloud Computing & Architecture', 'Computer Science & Engineering', 6, 4],
       ['CS3602', 'Artificial Intelligence & ML', 'Computer Science & Engineering', 6, 4],
       ['CS3603', 'Cryptography & Network Security', 'Computer Science & Engineering', 6, 3],
       ['CS3604', 'Site Reliability Engineering', 'Computer Science & Engineering', 6, 3],
       ['CS3605', 'Big Data Analytics', 'Computer Science & Engineering', 6, 3],
-      // Semester 6 ECE
       ['EC3601', 'VLSI Design', 'Electronics & Communication Engineering', 6, 4],
       ['EC3602', 'Embedded Systems & IoT', 'Electronics & Communication Engineering', 6, 4],
       ['EC3603', 'Digital Signal Processing', 'Electronics & Communication Engineering', 6, 4],
       ['EC3604', 'Wireless Communication', 'Electronics & Communication Engineering', 6, 3],
-      // Semester 6 IT
       ['IT3601', 'Enterprise Web Architecture', 'Information Technology', 6, 4],
       ['IT3602', 'Database Internals & Tuning', 'Information Technology', 6, 4],
       ['IT3603', 'Applied Machine Learning', 'Information Technology', 6, 3],
@@ -392,15 +599,17 @@ function seedInitialData(): void {
 
     const subjectIds: Record<string, number> = {};
     for (const sub of subjectsSeed) {
-      const res = insertSubject.run(sub[0], sub[1], sub[2], sub[3], sub[4]);
-      subjectIds[sub[0]] = Number(res.lastInsertRowid);
+      const res = await dbRun(
+        `INSERT INTO subjects (subject_code, subject_name, department, semester, credits, max_internal, max_external)
+         VALUES (?, ?, ?, ?, ?, 40, 60)`,
+        sub[0],
+        sub[1],
+        sub[2],
+        sub[3],
+        sub[4]
+      );
+      subjectIds[sub[0]] = res.lastInsertRowid;
     }
-
-    const insertResult = db.prepare(`
-      INSERT INTO examination_results
-      (student_id, subject_id, semester, exam_session, internal_marks, external_marks, total_marks, grade, grade_points, status, published_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
 
     const computeGrade = (total: number): { grade: string; points: number; status: 'PASS' | 'FAIL' } => {
       if (total >= 91) return { grade: 'O', points: 10, status: 'PASS' };
@@ -412,7 +621,6 @@ function seedInitialData(): void {
     };
 
     const rawResults: Array<[string, string, number, string, number, number, string]> = [
-      // Aarav Sharma - Sem 5 & Sem 6
       ['REG2026CSE001', 'CS3501', 5, 'Nov/Dec 2025', 36, 51, '2025-12-20T10:00:00Z'],
       ['REG2026CSE001', 'CS3502', 5, 'Nov/Dec 2025', 38, 54, '2025-12-20T10:00:00Z'],
       ['REG2026CSE001', 'CS3503', 5, 'Nov/Dec 2025', 35, 49, '2025-12-20T10:00:00Z'],
@@ -422,8 +630,6 @@ function seedInitialData(): void {
       ['REG2026CSE001', 'CS3603', 6, 'Apr/May 2026', 34, 48, '2026-05-18T09:30:00Z'],
       ['REG2026CSE001', 'CS3604', 6, 'Apr/May 2026', 39, 56, '2026-05-18T09:30:00Z'],
       ['REG2026CSE001', 'CS3605', 6, 'Apr/May 2026', 36, 50, '2026-05-18T09:30:00Z'],
-
-      // Priya Nair - Sem 5 & Sem 6
       ['REG2026CSE002', 'CS3501', 5, 'Nov/Dec 2025', 39, 55, '2025-12-20T10:00:00Z'],
       ['REG2026CSE002', 'CS3502', 5, 'Nov/Dec 2025', 38, 56, '2025-12-20T10:00:00Z'],
       ['REG2026CSE002', 'CS3503', 5, 'Nov/Dec 2025', 37, 54, '2025-12-20T10:00:00Z'],
@@ -433,14 +639,10 @@ function seedInitialData(): void {
       ['REG2026CSE002', 'CS3603', 6, 'Apr/May 2026', 38, 53, '2026-05-18T09:30:00Z'],
       ['REG2026CSE002', 'CS3604', 6, 'Apr/May 2026', 39, 55, '2026-05-18T09:30:00Z'],
       ['REG2026CSE002', 'CS3605', 6, 'Apr/May 2026', 37, 52, '2026-05-18T09:30:00Z'],
-
-      // Rohan Verma - Sem 6 ECE (includes one re-appear example for realistic academic data)
       ['REG2026ECE014', 'EC3601', 6, 'Apr/May 2026', 33, 46, '2026-05-18T09:30:00Z'],
       ['REG2026ECE014', 'EC3602', 6, 'Apr/May 2026', 36, 50, '2026-05-18T09:30:00Z'],
       ['REG2026ECE014', 'EC3603', 6, 'Apr/May 2026', 24, 21, '2026-05-18T09:30:00Z'],
       ['REG2026ECE014', 'EC3604', 6, 'Apr/May 2026', 34, 48, '2026-05-18T09:30:00Z'],
-
-      // Sneha Kulkarni - Sem 6 IT
       ['REG2026IT008', 'IT3601', 6, 'Apr/May 2026', 37, 52, '2026-05-18T09:30:00Z'],
       ['REG2026IT008', 'IT3602', 6, 'Apr/May 2026', 38, 51, '2026-05-18T09:30:00Z'],
       ['REG2026IT008', 'IT3603', 6, 'Apr/May 2026', 35, 49, '2026-05-18T09:30:00Z'],
@@ -450,7 +652,10 @@ function seedInitialData(): void {
     for (const [reg, subCode, sem, session, internal, external, pubAt] of rawResults) {
       const total = internal + external;
       const g = computeGrade(total);
-      insertResult.run(
+      await dbRun(
+        `INSERT INTO examination_results
+         (student_id, subject_id, semester, exam_session, internal_marks, external_marks, total_marks, grade, grade_points, status, published_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         studentIds[reg],
         subjectIds[subCode],
         sem,

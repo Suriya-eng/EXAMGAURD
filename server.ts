@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { createApp } from './server/app.ts';
+import { ensureDbReady } from './server/db.ts';
 import {
   broadcastTelemetry,
   collectMonitoringSnapshot,
@@ -12,20 +13,25 @@ import { evaluateAnomalies } from './server/anomaly.ts';
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer(): Promise<void> {
+  await ensureDbReady();
   const app = createApp();
 
   // Seed an initial baseline monitoring snapshot immediately
-  const initialSnapshot = collectMonitoringSnapshot();
-  persistMonitoringSnapshot(initialSnapshot);
+  const initialSnapshot = await collectMonitoringSnapshot();
+  await persistMonitoringSnapshot(initialSnapshot);
 
   // Real background monitoring loop (3-second sampling interval)
-  setInterval(() => {
-    const snapshot = collectMonitoringSnapshot();
-    persistMonitoringSnapshot(snapshot);
-    const incident = evaluateAnomalies(snapshot);
-    broadcastTelemetry('snapshot', snapshot);
-    if (incident) {
-      broadcastTelemetry('incident_created', incident);
+  setInterval(async () => {
+    try {
+      const snapshot = await collectMonitoringSnapshot();
+      await persistMonitoringSnapshot(snapshot);
+      const incident = await evaluateAnomalies(snapshot);
+      broadcastTelemetry('snapshot', snapshot);
+      if (incident) {
+        broadcastTelemetry('incident_created', incident);
+      }
+    } catch (err) {
+      console.error('Monitoring loop error:', err);
     }
   }, 3000);
 

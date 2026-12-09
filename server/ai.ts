@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
-import { db } from './db.ts';
+import { dbGet, dbRun } from './db.ts';
 import { writeAuditLog } from './auth.ts';
 import {
   ALLOWLISTED_RECOVERY_ACTIONS,
@@ -114,28 +114,24 @@ export async function analyzeIncidentWithAI(
   result: AIAnalysisStructured;
   errorNote?: string;
 }> {
-  const incident = db
-    .prepare('SELECT * FROM incidents WHERE id = ?')
-    .get(incidentId) as
-    | {
-        id: number;
-        incident_code: string;
-        title: string;
-        affected_service: string;
-        error_category: string;
-        severity: IncidentSeverity;
-        status: string;
-        observed_metrics_json: string;
-        related_logs_json: string;
-      }
-    | undefined;
+  const incident = await dbGet<{
+    id: number;
+    incident_code: string;
+    title: string;
+    affected_service: string;
+    error_category: string;
+    severity: IncidentSeverity;
+    status: string;
+    observed_metrics_json: string;
+    related_logs_json: string;
+  }>('SELECT * FROM incidents WHERE id = ?', incidentId);
 
   if (!incident) {
     throw new Error('Incident not found');
   }
 
   if (incident.status === 'DETECTED') {
-    db.prepare("UPDATE incidents SET status = 'INVESTIGATING' WHERE id = ?").run(incident.id);
+    await dbRun("UPDATE incidents SET status = 'INVESTIGATING' WHERE id = ?", incident.id);
   }
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -229,39 +225,38 @@ Rules:
     result = buildDeterministicFallback(incident);
   }
 
-  const insertRes = db
-    .prepare(`
-      INSERT INTO ai_analyses (
-        incident_id, model_used, is_fallback, incident_category, severity,
-        probable_root_cause, evidence_json, confidence, recommended_action,
-        recovery_risk, requires_approval, explanation, alternative_strategies_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
-      incident.id,
-      modelUsed,
-      isFallback ? 1 : 0,
-      result.incident_category,
-      result.severity,
-      result.probable_root_cause,
-      JSON.stringify(result.evidence),
-      result.confidence,
-      result.recommended_action,
-      result.recovery_risk,
-      result.requires_approval ? 1 : 0,
-      result.explanation,
-      JSON.stringify(result.alternative_strategies ?? [])
-    );
+  const insertRes = await dbRun(
+    `INSERT INTO ai_analyses (
+       incident_id, model_used, is_fallback, incident_category, severity,
+       probable_root_cause, evidence_json, confidence, recommended_action,
+       recovery_risk, requires_approval, explanation, alternative_strategies_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    incident.id,
+    modelUsed,
+    isFallback ? 1 : 0,
+    result.incident_category,
+    result.severity,
+    result.probable_root_cause,
+    JSON.stringify(result.evidence),
+    result.confidence,
+    result.recommended_action,
+    result.recovery_risk,
+    result.requires_approval ? 1 : 0,
+    result.explanation,
+    JSON.stringify(result.alternative_strategies ?? [])
+  );
 
-  // Update incident status based on approval policy if still investigating
   const nextStatus = result.requires_approval ? 'AWAITING_APPROVAL' : 'INVESTIGATING';
-  db.prepare(`
-    UPDATE incidents
-    SET severity = ?, status = CASE WHEN status IN ('DETECTED', 'INVESTIGATING') THEN ? ELSE status END
-    WHERE id = ?
-  `).run(result.severity, nextStatus, incident.id);
+  await dbRun(
+    `UPDATE incidents
+     SET severity = ?, status = CASE WHEN status IN ('DETECTED', 'INVESTIGATING') THEN ? ELSE status END
+     WHERE id = ?`,
+    result.severity,
+    nextStatus,
+    incident.id
+  );
 
-  writeAuditLog({
+  await writeAuditLog({
     actorUserId,
     actorRole: actorUserId ? 'ADMIN' : 'AI_ENGINE',
     action: 'AI_INCIDENT_ANALYSED',
@@ -276,7 +271,7 @@ Rules:
   });
 
   return {
-    analysisId: Number(insertRes.lastInsertRowid),
+    analysisId: insertRes.lastInsertRowid,
     modelUsed,
     isFallback,
     result,

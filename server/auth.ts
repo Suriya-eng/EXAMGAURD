@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db, hashPassword, verifyPassword } from './db.ts';
+import { dbGet, dbRun, dbTransaction, hashPassword, verifyPassword } from './db.ts';
 import type { AuthUser, UserRole } from './types.ts';
 
 const FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
@@ -28,7 +28,7 @@ export function signAuthToken(user: AuthUser): string {
     role: user.role,
     fullName: user.fullName,
     jti: crypto.randomUUID(),
-    exp: Date.now() + 1000 * 60 * 60 * 12, // 12 hours
+    exp: Date.now() + 1000 * 60 * 60 * 12,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -38,7 +38,7 @@ export function signAuthToken(user: AuthUser): string {
   return `${encoded}.${sig}`;
 }
 
-export function verifyAuthToken(token: string): (AuthUser & { jti: string }) | null {
+export async function verifyAuthToken(token: string): Promise<(AuthUser & { jti: string }) | null> {
   try {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -61,21 +61,22 @@ export function verifyAuthToken(token: string): (AuthUser & { jti: string }) | n
       return null;
     }
 
-    const revoked = db
-      .prepare('SELECT jti FROM revoked_tokens WHERE jti = ?')
-      .get(payload.jti) as { jti: string } | undefined;
+    const revoked = await dbGet<{ jti: string }>('SELECT jti FROM revoked_tokens WHERE jti = ?', payload.jti);
     if (revoked) return null;
 
-    const dbUser = db
-      .prepare('SELECT id, username, email, role, full_name, is_active FROM users WHERE id = ?')
-      .get(payload.sub) as
-      | { id: number; username: string; email: string; role: UserRole; full_name: string; is_active: number }
-      | undefined;
+    const dbUser = await dbGet<{
+      id: number;
+      username: string;
+      email: string;
+      role: UserRole;
+      full_name: string;
+      is_active: number;
+    }>('SELECT id, username, email, role, full_name, is_active FROM users WHERE id = ?', payload.sub);
 
-    if (!dbUser || dbUser.is_active !== 1) return null;
+    if (!dbUser || Number(dbUser.is_active) !== 1) return null;
 
     return {
-      id: dbUser.id,
+      id: Number(dbUser.id),
       username: dbUser.username,
       email: dbUser.email,
       role: dbUser.role,
@@ -87,22 +88,21 @@ export function verifyAuthToken(token: string): (AuthUser & { jti: string }) | n
   }
 }
 
-export function revokeToken(jti: string): void {
-  db.prepare('INSERT OR IGNORE INTO revoked_tokens (jti) VALUES (?)').run(jti);
+export async function revokeToken(jti: string): Promise<void> {
+  await dbRun('INSERT OR IGNORE INTO revoked_tokens (jti) VALUES (?)', jti);
 }
 
-export function writeAuditLog(params: {
+export async function writeAuditLog(params: {
   actorUserId: number | null;
   actorRole: string;
   action: string;
   targetResource: string;
   details: Record<string, unknown>;
   ipAddress?: string;
-}): void {
-  db.prepare(`
-    INSERT INTO audit_logs (actor_user_id, actor_role, action, target_resource, details_json, ip_address)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
+}): Promise<void> {
+  await dbRun(
+    `INSERT INTO audit_logs (actor_user_id, actor_role, action, target_resource, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?)`,
     params.actorUserId,
     params.actorRole,
     params.action,
@@ -116,14 +116,18 @@ export interface AuthenticatedRequest extends Request {
   authUser?: AuthUser & { jti: string };
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const user = verifyAuthToken(token);
+  const user = await verifyAuthToken(token);
   if (!user) {
     res.status(401).json({ error: 'Invalid or expired session token' });
     return;
@@ -146,48 +150,76 @@ export function requireRoles(roles: UserRole[]) {
   };
 }
 
-export function getAdminClaimStatus(): { adminClaimed: boolean; usesEnvPasscode: boolean } {
+export async function getAdminClaimStatus(): Promise<{ adminClaimed: boolean; usesEnvPasscode: boolean }> {
   const envPass = process.env.ADMIN_PASSCODE?.trim() ?? '';
-  const row = db
-    .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'ADMIN' AND is_active = 1")
-    .get() as { cnt: number };
+  const row = await dbGet<{ cnt: number }>(
+    "SELECT COUNT(*) as cnt FROM users WHERE role = 'ADMIN' AND is_active = 1"
+  );
   return {
-    adminClaimed: row.cnt > 0,
+    adminClaimed: Number(row?.cnt ?? 0) > 0,
     usesEnvPasscode: envPass.length > 0,
   };
 }
 
-export function authenticateUser(identifier: string, password: string): AuthUser | null {
+export async function authenticateUser(identifier: string, password: string): Promise<AuthUser | null> {
   const normalized = identifier.trim();
   if (!normalized || !password) return null;
 
-  const row = db
-    .prepare(`
-      SELECT id, username, email, password_hash, role, full_name, is_active
-      FROM users
-      WHERE (lower(username) = lower(?) OR lower(email) = lower(?)) AND is_active = 1
-    `)
-    .get(normalized, normalized) as
-    | {
-        id: number;
-        username: string;
-        email: string;
-        password_hash: string;
-        role: UserRole;
-        full_name: string;
-        is_active: number;
-      }
-    | undefined;
-
-  if (!row) return null;
-
   const envPass = process.env.ADMIN_PASSCODE?.trim();
+  const row = await dbGet<{
+    id: number;
+    username: string;
+    email: string;
+    password_hash: string;
+    role: UserRole;
+    full_name: string;
+    is_active: number;
+  }>(
+    `SELECT id, username, email, password_hash, role, full_name, is_active
+     FROM users
+     WHERE (lower(username) = lower(?) OR lower(email) = lower(?)) AND is_active = 1`,
+    normalized,
+    normalized
+  );
+
+  if (!row) {
+    if (
+      envPass &&
+      envPass.length > 0 &&
+      (normalized.toLowerCase() === 'admin' || normalized.toLowerCase() === 'admin@examguard.local')
+    ) {
+      const a = Buffer.from(password);
+      const b = Buffer.from(envPass);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        const existingAdmin = await dbGet<{ cnt: number }>(
+          "SELECT COUNT(*) as cnt FROM users WHERE role = 'ADMIN' AND is_active = 1"
+        );
+        if (Number(existingAdmin?.cnt ?? 0) === 0) {
+          const pwHash = hashPassword(envPass);
+          const inserted = await dbRun(
+            `INSERT INTO users (username, email, password_hash, role, full_name)
+             VALUES ('admin', 'admin@examguard.local', ?, 'ADMIN', 'Platform Administrator')`,
+            pwHash
+          );
+          return {
+            id: inserted.lastInsertRowid,
+            username: 'admin',
+            email: 'admin@examguard.local',
+            role: 'ADMIN',
+            fullName: 'Platform Administrator',
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   if (row.role === 'ADMIN' && envPass && envPass.length > 0) {
     const a = Buffer.from(password);
     const b = Buffer.from(envPass);
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
       return {
-        id: row.id,
+        id: Number(row.id),
         username: row.username,
         email: row.email,
         role: row.role,
@@ -199,7 +231,7 @@ export function authenticateUser(identifier: string, password: string): AuthUser
   if (!verifyPassword(password, row.password_hash)) return null;
 
   return {
-    id: row.id,
+    id: Number(row.id),
     username: row.username,
     email: row.email,
     role: row.role,
@@ -207,13 +239,13 @@ export function authenticateUser(identifier: string, password: string): AuthUser
   };
 }
 
-export function bootstrapFirstAdmin(params: {
+export async function bootstrapFirstAdmin(params: {
   username: string;
   email: string;
   password: string;
   fullName: string;
-}): { ok: true; user: AuthUser } | { ok: false; error: string } {
-  const status = getAdminClaimStatus();
+}): Promise<{ ok: true; user: AuthUser } | { ok: false; error: string }> {
+  const status = await getAdminClaimStatus();
   if (status.usesEnvPasscode) {
     return { ok: false, error: 'Admin passcode is managed via server environment configuration.' };
   }
@@ -228,43 +260,44 @@ export function bootstrapFirstAdmin(params: {
     return { ok: false, error: 'Provide valid username, email, and password (min 8 characters).' };
   }
 
-  const tx = db.transaction(() => {
-    const existing = db
-      .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'ADMIN' AND is_active = 1")
-      .get() as { cnt: number };
-    if (existing.cnt > 0) {
-      throw new Error('ALREADY_CLAIMED');
-    }
+  try {
+    const user = await dbTransaction(async (tx) => {
+      const existing = await tx.get<{ cnt: number }>(
+        "SELECT COUNT(*) as cnt FROM users WHERE role = 'ADMIN' AND is_active = 1"
+      );
+      if (Number(existing?.cnt ?? 0) > 0) {
+        throw new Error('ALREADY_CLAIMED');
+      }
 
-    const pwHash = hashPassword(params.password);
-    const res = db
-      .prepare(`
-        INSERT INTO users (username, email, password_hash, role, full_name)
-        VALUES (?, ?, ?, 'ADMIN', ?)
-      `)
-      .run(cleanUsername, cleanEmail, pwHash, cleanName);
+      const pwHash = hashPassword(params.password);
+      const res = await tx.run(
+        `INSERT INTO users (username, email, password_hash, role, full_name)
+         VALUES (?, ?, ?, 'ADMIN', ?)`,
+        cleanUsername,
+        cleanEmail,
+        pwHash,
+        cleanName
+      );
 
-    const user: AuthUser = {
-      id: Number(res.lastInsertRowid),
-      username: cleanUsername,
-      email: cleanEmail,
-      role: 'ADMIN',
-      fullName: cleanName,
-    };
+      const created: AuthUser = {
+        id: res.lastInsertRowid,
+        username: cleanUsername,
+        email: cleanEmail,
+        role: 'ADMIN',
+        fullName: cleanName,
+      };
 
-    writeAuditLog({
-      actorUserId: user.id,
-      actorRole: 'ADMIN',
-      action: 'BOOTSTRAP_ADMIN',
-      targetResource: `user:${user.id}`,
-      details: { username: cleanUsername, email: cleanEmail },
+      await tx.run(
+        `INSERT INTO audit_logs (actor_user_id, actor_role, action, target_resource, details_json, ip_address)
+         VALUES (?, 'ADMIN', 'BOOTSTRAP_ADMIN', ?, ?, '127.0.0.1')`,
+        created.id,
+        `user:${created.id}`,
+        JSON.stringify({ username: cleanUsername, email: cleanEmail })
+      );
+
+      return created;
     });
 
-    return user;
-  });
-
-  try {
-    const user = tx();
     return { ok: true, user };
   } catch (err) {
     if (err instanceof Error && err.message === 'ALREADY_CLAIMED') {
@@ -274,7 +307,6 @@ export function bootstrapFirstAdmin(params: {
   }
 }
 
-// Simple per-IP in-memory rate limiter for auth & AI endpoints
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
 export function rateLimit(maxRequests: number, windowMs: number) {

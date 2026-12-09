@@ -1,6 +1,11 @@
-import { db } from './db.ts';
+import { dbGet, dbRun } from './db.ts';
 import { writeAuditLog } from './auth.ts';
-import { collectMonitoringSnapshot, measureDbQueryLatency, persistMonitoringSnapshot, broadcastTelemetry } from './monitoring.ts';
+import {
+  broadcastTelemetry,
+  collectMonitoringSnapshot,
+  measureDbQueryLatency,
+  persistMonitoringSnapshot,
+} from './monitoring.ts';
 import { sandboxState } from './simulationState.ts';
 import type { RecoveryActionCode } from './types.ts';
 
@@ -14,10 +19,8 @@ export interface RecoveryExecutionResult {
   historyId?: number;
 }
 
-function getSettingNumber(key: string, fallback: number): number {
-  const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as
-    | { value: string }
-    | undefined;
+async function getSettingNumber(key: string, fallback: number): Promise<number> {
+  const row = await dbGet<{ value: string }>('SELECT value FROM system_settings WHERE key = ?', key);
   const parsed = row ? Number(row.value) : NaN;
   return Number.isFinite(parsed) ? parsed : fallback;
 }
@@ -29,51 +32,42 @@ export async function executeRecoveryForIncident(params: {
   actorRole: string;
   manualApproval: boolean;
 }): Promise<RecoveryExecutionResult> {
-  const incident = db
-    .prepare('SELECT * FROM incidents WHERE id = ?')
-    .get(params.incidentId) as
-    | {
-        id: number;
-        incident_code: string;
-        title: string;
-        affected_service: string;
-        error_category: string;
-        status: string;
-        is_simulation: number;
-        simulation_fault_type: string | null;
-      }
-    | undefined;
+  const incident = await dbGet<{
+    id: number;
+    incident_code: string;
+    title: string;
+    affected_service: string;
+    error_category: string;
+    status: string;
+    is_simulation: number;
+    simulation_fault_type: string | null;
+  }>('SELECT * FROM incidents WHERE id = ?', params.incidentId);
 
   if (!incident) {
     throw new Error('Incident not found');
   }
 
-  // Step 3: Determine action from explicit allowlisted choice or latest AI analysis
   let chosenCode = params.actionCode;
   if (!chosenCode) {
-    const latestAi = db
-      .prepare('SELECT recommended_action FROM ai_analyses WHERE incident_id = ? ORDER BY id DESC LIMIT 1')
-      .get(incident.id) as { recommended_action: string } | undefined;
+    const latestAi = await dbGet<{ recommended_action: string }>(
+      'SELECT recommended_action FROM ai_analyses WHERE incident_id = ? ORDER BY id DESC LIMIT 1',
+      incident.id
+    );
     chosenCode = latestAi?.recommended_action ?? 'RESTART_API_WORKER';
   }
 
-  // Step 4: Check allowlist in recovery_actions table
-  const actionDef = db
-    .prepare('SELECT * FROM recovery_actions WHERE action_code = ? AND is_allowlisted = 1')
-    .get(chosenCode) as
-    | {
-        action_code: RecoveryActionCode;
-        display_name: string;
-        target_service: string;
-        risk_level: string;
-        requires_approval: number;
-        cooldown_seconds: number;
-        max_retries: number;
-      }
-    | undefined;
+  const actionDef = await dbGet<{
+    action_code: RecoveryActionCode;
+    display_name: string;
+    target_service: string;
+    risk_level: string;
+    requires_approval: number;
+    cooldown_seconds: number;
+    max_retries: number;
+  }>('SELECT * FROM recovery_actions WHERE action_code = ? AND is_allowlisted = 1', chosenCode);
 
   if (!actionDef) {
-    writeAuditLog({
+    await writeAuditLog({
       actorUserId: params.executedByUserId,
       actorRole: params.actorRole,
       action: 'RECOVERY_BLOCKED_ALLOWLIST',
@@ -90,9 +84,8 @@ export async function executeRecoveryForIncident(params: {
     };
   }
 
-  // Step 5: Check approval policy
-  if (actionDef.requires_approval === 1 && !params.manualApproval) {
-    db.prepare("UPDATE incidents SET status = 'AWAITING_APPROVAL' WHERE id = ?").run(incident.id);
+  if (Number(actionDef.requires_approval) === 1 && !params.manualApproval) {
+    await dbRun("UPDATE incidents SET status = 'AWAITING_APPROVAL' WHERE id = ?", incident.id);
     return {
       ok: false,
       status: 'BLOCKED_POLICY',
@@ -103,8 +96,7 @@ export async function executeRecoveryForIncident(params: {
     };
   }
 
-  // Step 6: Check circuit breaker, cooldown, and max retries
-  const maxFailures = getSettingNumber('circuit_breaker_max_failures', 2);
+  const maxFailures = await getSettingNumber('circuit_breaker_max_failures', 2);
   if (sandboxState.circuitBreakerTrippedUntil && Date.now() < sandboxState.circuitBreakerTrippedUntil) {
     return {
       ok: false,
@@ -116,45 +108,47 @@ export async function executeRecoveryForIncident(params: {
     };
   }
 
-  const retryRow = db
-    .prepare('SELECT COUNT(*) as cnt FROM recovery_history WHERE incident_id = ?')
-    .get(incident.id) as { cnt: number };
+  const retryRow = await dbGet<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM recovery_history WHERE incident_id = ?',
+    incident.id
+  );
 
-  if (retryRow.cnt >= actionDef.max_retries) {
-    db.prepare("UPDATE incidents SET status = 'ESCALATED' WHERE id = ?").run(incident.id);
+  if (Number(retryRow?.cnt ?? 0) >= Number(actionDef.max_retries)) {
+    await dbRun("UPDATE incidents SET status = 'ESCALATED' WHERE id = ?", incident.id);
     return {
       ok: false,
       status: 'BLOCKED_CIRCUIT_BREAKER',
       incidentStatus: 'ESCALATED',
       actionCode: actionDef.action_code,
       message: `Maximum retry limit (${actionDef.max_retries}) reached for ${incident.incident_code}. Escalated to human SRE.`,
-      verificationEvidence: { attempts: retryRow.cnt, maxRetries: actionDef.max_retries },
+      verificationEvidence: { attempts: retryRow?.cnt ?? 0, maxRetries: actionDef.max_retries },
     };
   }
 
-  const lastExecution = db
-    .prepare('SELECT started_at FROM recovery_history WHERE action_code = ? ORDER BY id DESC LIMIT 1')
-    .get(actionDef.action_code) as { started_at: string } | undefined;
+  const lastExecution = await dbGet<{ started_at: string }>(
+    'SELECT started_at FROM recovery_history WHERE action_code = ? ORDER BY id DESC LIMIT 1',
+    actionDef.action_code
+  );
 
-  if (lastExecution && !incident.is_simulation) {
+  if (lastExecution && Number(incident.is_simulation) === 0) {
     const elapsedSec = (Date.now() - new Date(lastExecution.started_at + 'Z').getTime()) / 1000;
-    if (elapsedSec >= 0 && elapsedSec < actionDef.cooldown_seconds) {
+    if (elapsedSec >= 0 && elapsedSec < Number(actionDef.cooldown_seconds)) {
       return {
         ok: false,
         status: 'BLOCKED_COOLDOWN',
         incidentStatus: incident.status,
         actionCode: actionDef.action_code,
-        message: `Cooldown active for ${actionDef.action_code}. Retry after ${Math.ceil(actionDef.cooldown_seconds - elapsedSec)}s.`,
+        message: `Cooldown active for ${actionDef.action_code}. Retry after ${Math.ceil(Number(actionDef.cooldown_seconds) - elapsedSec)}s.`,
         verificationEvidence: { cooldownSeconds: actionDef.cooldown_seconds },
       };
     }
   }
 
-  // Step 7: Transition to RECOVERING and execute predefined safe orchestrator handler
-  const preSnapshot = collectMonitoringSnapshot();
-  const previousHealthStatus = preSnapshot.availabilityPercent >= 95 && preSnapshot.dbConnected ? 'HEALTHY' : 'DEGRADED';
+  const preSnapshot = await collectMonitoringSnapshot();
+  const previousHealthStatus =
+    preSnapshot.availabilityPercent >= 95 && preSnapshot.dbConnected ? 'HEALTHY' : 'DEGRADED';
 
-  db.prepare("UPDATE incidents SET status = 'RECOVERING' WHERE id = ?").run(incident.id);
+  await dbRun("UPDATE incidents SET status = 'RECOVERING' WHERE id = ?", incident.id);
   broadcastTelemetry('incident_update', { incidentId: incident.id, status: 'RECOVERING' });
 
   await new Promise((r) => setTimeout(r, 350));
@@ -164,10 +158,7 @@ export async function executeRecoveryForIncident(params: {
   if (!isUnrecoverable) {
     if (actionDef.action_code === 'SCALE_PORTAL_REPLICAS') {
       sandboxState.activeReplicas = Math.min(6, sandboxState.activeReplicas + 2);
-      if (
-        sandboxState.activeFault === 'HIGH_CPU' ||
-        sandboxState.activeFault === 'HIGH_LATENCY'
-      ) {
+      if (sandboxState.activeFault === 'HIGH_CPU' || sandboxState.activeFault === 'HIGH_LATENCY') {
         sandboxState.activeFault = null;
       }
     } else if (actionDef.action_code === 'RECYCLE_DB_POOL') {
@@ -187,15 +178,14 @@ export async function executeRecoveryForIncident(params: {
     }
   }
 
-  // Step 8 & 9: Transition to VERIFYING and run post-recovery health checks
-  db.prepare("UPDATE incidents SET status = 'VERIFYING' WHERE id = ?").run(incident.id);
+  await dbRun("UPDATE incidents SET status = 'VERIFYING' WHERE id = ?", incident.id);
   broadcastTelemetry('incident_update', { incidentId: incident.id, status: 'VERIFYING' });
 
   await new Promise((r) => setTimeout(r, 350));
 
-  const dbCheck = measureDbQueryLatency();
-  const postSnapshot = collectMonitoringSnapshot();
-  persistMonitoringSnapshot(postSnapshot);
+  const dbCheck = await measureDbQueryLatency();
+  const postSnapshot = await collectMonitoringSnapshot();
+  await persistMonitoringSnapshot(postSnapshot);
 
   const healthChecksPassed =
     !isUnrecoverable &&
@@ -207,8 +197,10 @@ export async function executeRecoveryForIncident(params: {
     postSnapshot.cpuPercent < 88;
 
   const verificationEvidence = {
-    healthEndpoint: postSnapshot.availabilityPercent >= 95 ? 'PASS (200 OK)' : 'FAIL (503 Service Unavailable)',
-    databaseConnectivity: dbCheck.connected && postSnapshot.dbConnected ? `PASS (${dbCheck.latencyMs}ms)` : 'FAIL (Pool Timeout)',
+    healthEndpoint:
+      postSnapshot.availabilityPercent >= 95 ? 'PASS (200 OK)' : 'FAIL (503 Service Unavailable)',
+    databaseConnectivity:
+      dbCheck.connected && postSnapshot.dbConnected ? `PASS (${dbCheck.latencyMs}ms)` : 'FAIL (Pool Timeout)',
     apiResponseMs: postSnapshot.apiResponseMs,
     errorRatePercent: postSnapshot.errorRatePercent,
     cpuPercent: postSnapshot.cpuPercent,
@@ -221,33 +213,26 @@ export async function executeRecoveryForIncident(params: {
     sandboxState.circuitBreakerTrippedUntil = null;
     const resolvedAt = new Date().toISOString();
 
-    db.prepare("UPDATE incidents SET status = 'RESOLVED', resolved_at = ? WHERE id = ?").run(
-      resolvedAt,
-      incident.id
+    await dbRun("UPDATE incidents SET status = 'RESOLVED', resolved_at = ? WHERE id = ?", resolvedAt, incident.id);
+
+    const histRes = await dbRun(
+      `INSERT INTO recovery_history (
+         incident_id, action_code, executed_by_user_id, execution_mode,
+         previous_health_status, execution_status, post_recovery_health_status,
+         verification_evidence_json, verified_at
+       ) VALUES (?, ?, ?, ?, ?, 'SUCCESS', 'HEALTHY', ?, ?)`,
+      incident.id,
+      actionDef.action_code,
+      params.executedByUserId,
+      params.manualApproval ? 'MANUAL_APPROVED' : 'AUTO',
+      previousHealthStatus,
+      JSON.stringify(verificationEvidence),
+      resolvedAt
     );
 
-    const histRes = db
-      .prepare(`
-        INSERT INTO recovery_history (
-          incident_id, action_code, executed_by_user_id, execution_mode,
-          previous_health_status, execution_status, post_recovery_health_status,
-          verification_evidence_json, verified_at
-        ) VALUES (?, ?, ?, ?, ?, 'SUCCESS', 'HEALTHY', ?, ?)
-      `)
-      .run(
-        incident.id,
-        actionDef.action_code,
-        params.executedByUserId,
-        params.manualApproval ? 'MANUAL_APPROVED' : 'AUTO',
-        previousHealthStatus,
-        JSON.stringify(verificationEvidence),
-        resolvedAt
-      );
-
-    db.prepare(`
-      INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
-      VALUES (?, ?, 'INFO', ?, 200, ?, ?, ?)
-    `).run(
+    await dbRun(
+      `INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
+       VALUES (?, ?, 'INFO', ?, 200, ?, ?, ?)`,
       resolvedAt,
       incident.affected_service,
       `RECOVERY VERIFIED: Executed ${actionDef.action_code}; portal availability restored to ${postSnapshot.availabilityPercent}%.`,
@@ -256,7 +241,7 @@ export async function executeRecoveryForIncident(params: {
       incident.is_simulation
     );
 
-    writeAuditLog({
+    await writeAuditLog({
       actorUserId: params.executedByUserId,
       actorRole: params.actorRole,
       action: 'RECOVERY_VERIFIED_RESOLVED',
@@ -274,11 +259,10 @@ export async function executeRecoveryForIncident(params: {
       actionCode: actionDef.action_code,
       message: `Recovery action '${actionDef.display_name}' executed and verified healthy.`,
       verificationEvidence,
-      historyId: Number(histRes.lastInsertRowid),
+      historyId: histRes.lastInsertRowid,
     };
   }
 
-  // Step 10 (Failure Path): Escalate and trip circuit breaker if threshold reached
   sandboxState.consecutiveRecoveryFailures += 1;
   const shouldEscalate = sandboxState.consecutiveRecoveryFailures >= maxFailures || isUnrecoverable;
   const finalIncidentStatus = shouldEscalate ? 'ESCALATED' : 'FAILED';
@@ -287,30 +271,26 @@ export async function executeRecoveryForIncident(params: {
     sandboxState.circuitBreakerTrippedUntil = Date.now() + 60_000;
   }
 
-  db.prepare('UPDATE incidents SET status = ? WHERE id = ?').run(finalIncidentStatus, incident.id);
+  await dbRun('UPDATE incidents SET status = ? WHERE id = ?', finalIncidentStatus, incident.id);
 
-  const histRes = db
-    .prepare(`
-      INSERT INTO recovery_history (
-        incident_id, action_code, executed_by_user_id, execution_mode,
-        previous_health_status, execution_status, post_recovery_health_status,
-        verification_evidence_json, verified_at
-      ) VALUES (?, ?, ?, ?, ?, 'FAILED', 'UNHEALTHY', ?, ?)
-    `)
-    .run(
-      incident.id,
-      actionDef.action_code,
-      params.executedByUserId,
-      params.manualApproval ? 'MANUAL_APPROVED' : 'AUTO',
-      previousHealthStatus,
-      JSON.stringify(verificationEvidence),
-      new Date().toISOString()
-    );
+  const histRes = await dbRun(
+    `INSERT INTO recovery_history (
+       incident_id, action_code, executed_by_user_id, execution_mode,
+       previous_health_status, execution_status, post_recovery_health_status,
+       verification_evidence_json, verified_at
+     ) VALUES (?, ?, ?, ?, ?, 'FAILED', 'UNHEALTHY', ?, ?)`,
+    incident.id,
+    actionDef.action_code,
+    params.executedByUserId,
+    params.manualApproval ? 'MANUAL_APPROVED' : 'AUTO',
+    previousHealthStatus,
+    JSON.stringify(verificationEvidence),
+    new Date().toISOString()
+  );
 
-  db.prepare(`
-    INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
-    VALUES (?, ?, 'CRITICAL', ?, 503, ?, ?, ?)
-  `).run(
+  await dbRun(
+    `INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
+     VALUES (?, ?, 'CRITICAL', ?, 503, ?, ?, ?)`,
     new Date().toISOString(),
     incident.affected_service,
     `RECOVERY VERIFICATION FAILED: ${actionDef.action_code} did not restore health. Incident ${finalIncidentStatus} for manual SRE intervention.`,
@@ -319,7 +299,7 @@ export async function executeRecoveryForIncident(params: {
     incident.is_simulation
   );
 
-  writeAuditLog({
+  await writeAuditLog({
     actorUserId: params.executedByUserId,
     actorRole: params.actorRole,
     action: 'RECOVERY_FAILED_ESCALATED',
@@ -342,6 +322,6 @@ export async function executeRecoveryForIncident(params: {
     message:
       'Post-recovery health checks failed. Automated retries halted and incident escalated for human engineer intervention.',
     verificationEvidence,
-    historyId: Number(histRes.lastInsertRowid),
+    historyId: histRes.lastInsertRowid,
   };
 }

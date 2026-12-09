@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getAuthToken } from '../services/api';
+import { getAuthToken, resolveApiUrl } from '../services/api';
 import type { MonitoringSnapshot } from '../types';
 
 export function useTelemetryStream(enabled: boolean) {
@@ -17,7 +17,7 @@ export function useTelemetryStream(enabled: boolean) {
 
     async function connectStream() {
       try {
-        const response = await fetch('/api/monitoring/stream', {
+        const response = await fetch(resolveApiUrl('/api/monitoring/stream'), {
           headers: {
             Authorization: `Bearer ${token}`,
             Accept: 'text/event-stream',

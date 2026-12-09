@@ -1,4 +1,4 @@
-import { db } from './db.ts';
+import { dbAll, dbGet, dbRun } from './db.ts';
 import type { IncidentSeverity, MonitoringSnapshot } from './types.ts';
 
 interface Thresholds {
@@ -9,11 +9,8 @@ interface Thresholds {
   errorRateHigh: number;
 }
 
-function getThresholds(): Thresholds {
-  const rows = db.prepare('SELECT key, value FROM system_settings').all() as Array<{
-    key: string;
-    value: string;
-  }>;
+async function getThresholds(): Promise<Thresholds> {
+  const rows = await dbAll<{ key: string; value: string }>('SELECT key, value FROM system_settings');
   const map = new Map(rows.map((r) => [r.key, Number(r.value)]));
   return {
     cpuHigh: map.get('cpu_threshold_high') || 80,
@@ -37,16 +34,22 @@ export interface DetectedIncidentRecord {
   detected_at: string;
 }
 
-function computeMovingAverage(column: 'cpu_percent' | 'api_response_ms' | 'error_rate_percent', limit = 5): number {
-  const rows = db
-    .prepare(`SELECT ${column} as val FROM monitoring_metrics ORDER BY id DESC LIMIT ?`)
-    .all(limit) as Array<{ val: number }>;
+async function computeMovingAverage(
+  column: 'cpu_percent' | 'memory_percent' | 'api_response_ms' | 'error_rate_percent',
+  limit = 5
+): Promise<number> {
+  const rows = await dbAll<{ val: number }>(
+    `SELECT ${column} as val FROM monitoring_metrics ORDER BY id DESC LIMIT ?`,
+    limit
+  );
   if (rows.length === 0) return 0;
-  return rows.reduce((sum, r) => sum + r.val, 0) / rows.length;
+  return rows.reduce((sum, r) => sum + Number(r.val), 0) / rows.length;
 }
 
-export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedIncidentRecord | null {
-  const t = getThresholds();
+export async function evaluateAnomalies(
+  snapshot: MonitoringSnapshot
+): Promise<DetectedIncidentRecord | null> {
+  const t = await getThresholds();
 
   let candidate: {
     title: string;
@@ -63,7 +66,8 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
       service: 'student-portal-api',
       category: 'UNRECOVERABLE_OUTAGE',
       severity: 'CRITICAL',
-      logMessage: 'CRITICAL: Container crash combined with persistent database pool deadlock; automated restart unverified.',
+      logMessage:
+        'CRITICAL: Container crash combined with persistent database pool deadlock; automated restart unverified.',
       statusCode: 503,
     };
   } else if (!snapshot.dbConnected) {
@@ -81,7 +85,8 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
       service: 'student-portal-api',
       category: 'APPLICATION_UNAVAILABLE',
       severity: 'CRITICAL',
-      logMessage: 'CRITICAL: Health probe /health/ready failed with connection refused; portal container unreachable.',
+      logMessage:
+        'CRITICAL: Health probe /health/ready failed with connection refused; portal container unreachable.',
       statusCode: 503,
     };
   } else if (snapshot.errorRatePercent >= t.errorRateHigh) {
@@ -94,7 +99,7 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
       statusCode: 503,
     };
   } else if (snapshot.apiResponseMs >= t.latencyHighMs) {
-    const movingAvg = computeMovingAverage('api_response_ms', 3);
+    const movingAvg = await computeMovingAverage('api_response_ms', 3);
     if (snapshot.isSimulated || movingAvg >= t.latencyHighMs * 0.8) {
       candidate = {
         title: 'API Response Latency Degradation on /api/results',
@@ -106,7 +111,7 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
       };
     }
   } else if (snapshot.cpuPercent >= t.cpuHigh) {
-    const movingAvg = computeMovingAverage('cpu_percent', 3);
+    const movingAvg = await computeMovingAverage('cpu_percent', 3);
     if (snapshot.isSimulated || movingAvg >= t.cpuHigh) {
       candidate = {
         title: 'Sustained CPU Saturation on Portal Compute Node',
@@ -118,7 +123,7 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
       };
     }
   } else if (snapshot.memoryPercent >= t.memHigh) {
-    const movingAvg = computeMovingAverage('memory_percent' as never, 3);
+    const movingAvg = await computeMovingAverage('memory_percent', 3);
     if (snapshot.isSimulated || movingAvg >= t.memHigh) {
       candidate = {
         title: 'High Memory Utilization Approaching Container Limit',
@@ -133,20 +138,20 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
 
   if (!candidate) return null;
 
-  // Deduplication: check for active unresolved incident with same service + category
-  const existing = db
-    .prepare(`
-      SELECT id, incident_code, title, affected_service, error_category, severity, status,
-             is_simulation, simulation_fault_type, detected_at
-      FROM incidents
-      WHERE affected_service = ? AND error_category = ?
-        AND status NOT IN ('RESOLVED', 'FAILED', 'ESCALATED')
-      ORDER BY id DESC LIMIT 1
-    `)
-    .get(candidate.service, candidate.category) as DetectedIncidentRecord | undefined;
+  const existing = await dbGet<DetectedIncidentRecord>(
+    `SELECT id, incident_code, title, affected_service, error_category, severity, status,
+            is_simulation, simulation_fault_type, detected_at
+     FROM incidents
+     WHERE affected_service = ? AND error_category = ?
+       AND status NOT IN ('RESOLVED', 'FAILED', 'ESCALATED')
+     ORDER BY id DESC LIMIT 1`,
+    candidate.service,
+    candidate.category
+  );
 
   if (existing) {
-    db.prepare('UPDATE incidents SET observed_metrics_json = ? WHERE id = ?').run(
+    await dbRun(
+      'UPDATE incidents SET observed_metrics_json = ? WHERE id = ?',
       JSON.stringify(snapshot),
       existing.id
     );
@@ -159,31 +164,27 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
     `[${snapshot.timestamp}] Metrics: CPU=${snapshot.cpuPercent}%, Mem=${snapshot.memoryPercent}%, Latency=${snapshot.apiResponseMs}ms, ErrRate=${snapshot.errorRatePercent}%, DB=${snapshot.dbConnected ? 'UP' : 'DOWN'}`,
   ];
 
-  const res = db
-    .prepare(`
-      INSERT INTO incidents (
-        incident_code, title, affected_service, error_category, severity,
-        status, is_simulation, simulation_fault_type, observed_metrics_json, related_logs_json
-      ) VALUES (?, ?, ?, ?, ?, 'DETECTED', ?, ?, ?, ?)
-    `)
-    .run(
-      incidentCode,
-      candidate.title,
-      candidate.service,
-      candidate.category,
-      candidate.severity,
-      snapshot.isSimulated ? 1 : 0,
-      snapshot.activeFault,
-      JSON.stringify(snapshot),
-      JSON.stringify(relatedLogs)
-    );
+  const res = await dbRun(
+    `INSERT INTO incidents (
+       incident_code, title, affected_service, error_category, severity,
+       status, is_simulation, simulation_fault_type, observed_metrics_json, related_logs_json
+     ) VALUES (?, ?, ?, ?, ?, 'DETECTED', ?, ?, ?, ?)`,
+    incidentCode,
+    candidate.title,
+    candidate.service,
+    candidate.category,
+    candidate.severity,
+    snapshot.isSimulated ? 1 : 0,
+    snapshot.activeFault,
+    JSON.stringify(snapshot),
+    JSON.stringify(relatedLogs)
+  );
 
-  const incidentId = Number(res.lastInsertRowid);
+  const incidentId = res.lastInsertRowid;
 
-  db.prepare(`
-    INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  await dbRun(
+    `INSERT INTO application_logs (timestamp, service, level, message, status_code, latency_ms, incident_id, is_simulated)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     snapshot.timestamp,
     candidate.service,
     candidate.severity === 'CRITICAL' ? 'CRITICAL' : 'ERROR',
@@ -194,11 +195,12 @@ export function evaluateAnomalies(snapshot: MonitoringSnapshot): DetectedInciden
     snapshot.isSimulated ? 1 : 0
   );
 
-  return db
-    .prepare(`
-      SELECT id, incident_code, title, affected_service, error_category, severity, status,
-             is_simulation, simulation_fault_type, detected_at
-      FROM incidents WHERE id = ?
-    `)
-    .get(incidentId) as DetectedIncidentRecord;
+  return (
+    (await dbGet<DetectedIncidentRecord>(
+      `SELECT id, incident_code, title, affected_service, error_category, severity, status,
+              is_simulation, simulation_fault_type, detected_at
+       FROM incidents WHERE id = ?`,
+      incidentId
+    )) ?? null
+  );
 }
